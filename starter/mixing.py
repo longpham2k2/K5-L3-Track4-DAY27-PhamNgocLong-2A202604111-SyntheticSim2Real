@@ -220,4 +220,96 @@ def build_v2_recipe(
         - Bảo vệ `day_clear` F1 không tụt quá ngưỡng,
         - Giữ sai số hiệu chuẩn `ECE` thấp (không đoán quá tự tin sai lệch).
     """
-    raise NotImplementedError("TODO CP5: build_v2_recipe")
+    from lib.model import DetectorHead, train_detector_head
+    from starter import audit, curation, label_trust, sim_adapt
+
+    rX_tr = np.asarray(real_train_X, dtype=float)
+    ry_tr = np.asarray(real_train_y, dtype=int)
+    rX_va = np.asarray(real_val_X, dtype=float)
+    ry_va = np.asarray(real_val_y, dtype=int)
+    sl_va = np.asarray(real_val_slices, dtype=int)
+    unlabeled_nr = np.asarray(real_unlabeled_nr, dtype=float)
+    d_dim = rX_tr.shape[1]
+
+    # 1. Lọc dữ liệu AI sinh (Label Trust + Decontamination + Near-Dedup)
+    keep_trust, _ = label_trust.filter_label_trust(
+        gen_pack, min_iou=0.60, min_score=0.55, max_ghosts=0
+    )
+    keep_gen, _ = curation.dedup_and_decontaminate(
+        gen_pack["emb"], keep_trust, rX_va, dup_thresh=0.95, leak_thresh=0.95
+    )
+    if int(np.sum(keep_gen)) > 0:
+        gen_X = np.asarray(gen_pack["emb"][keep_gen], dtype=float)
+        gen_y = np.asarray(gen_pack["label"][keep_gen], dtype=int)
+    else:
+        gen_X = np.empty((0, d_dim), dtype=float)
+        gen_y = np.empty(0, dtype=int)
+
+    # 2. Làm sạch Sim + Targeted Domain Randomization
+    csX, csy, _ = sim_adapt.sanitize_sim_pool(sim_embs, sim_labels, max_abs=20.0)
+    if len(csX) > 0 and len(unlabeled_nr) > 0:
+        gap_stats = sim_adapt.estimate_real_gap(csX, unlabeled_nr)
+        sim_dr = sim_adapt.apply_targeted_dr(csX, gap_stats, seed=12, jitter_range=0.15)
+    else:
+        sim_dr = csX
+
+    if len(gen_X) > 0 and len(sim_dr) > 0:
+        synth_X = np.vstack([gen_X, sim_dr])
+        synth_y = np.concatenate([gen_y, csy])
+    elif len(gen_X) > 0:
+        synth_X, synth_y = gen_X, gen_y
+    else:
+        synth_X, synth_y = sim_dr, csy
+
+    # 3. Baseline để đặt ngưỡng bảo vệ day_clear_f1 (chừa biên an toàn 0.020 < 0.025)
+    m_base = train_detector_head(rX_tr, ry_tr)
+    sm_base = audit.slice_metrics(ry_va, m_base.predict_proba(rX_va), sl_va, threshold=0.5)
+    base_dc_f1 = sm_base["per_slice"]["day_clear"]["f1"]
+    min_dc_f1 = base_dc_f1 - 0.020
+
+    def _best_temp_calibration(w_vec: np.ndarray, b_val: float, th_val: float) -> tuple[np.ndarray, float, float, float]:
+        logits_va = rX_va @ w_vec + b_val
+        th_clipped = float(np.clip(th_val, 1e-4, 1.0 - 1e-4))
+        logit_th = float(np.log(th_clipped / (1.0 - th_clipped)))
+        best_ece = float("inf")
+        best_res = (w_vec, b_val, th_val, 1.0)
+        for temp in (0.7, 0.85, 1.0, 1.2, 1.5, 1.9, 2.4):
+            probs_t = 1.0 / (1.0 + np.exp(-np.clip(logits_va / temp, -35.0, 35.0)))
+            ece_t = expected_calibration_error(ry_va, probs_t)
+            if ece_t < best_ece:
+                best_ece = ece_t
+                th_t = float(1.0 / (1.0 + np.exp(-np.clip(logit_th / temp, -35.0, 35.0))))
+                best_res = (w_vec / temp, b_val / temp, th_t, ece_t)
+        return best_res
+
+    # 4. Quét lưới (alpha, threshold) tối ưu night_rain_f1 với ràng buộc DC_F1 và ECE
+    best_score: tuple[float, float, float] | None = None
+    best_out: dict | None = None
+
+    for alpha in (0.0, 0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70):
+        Xm, ym, wm = make_same_budget_mix(rX_tr, ry_tr, synth_X, synth_y, alpha)
+        head = train_detector_head(Xm, ym, wm)
+        probs = head.predict_proba(rX_va)
+
+        for th in np.round(np.linspace(0.20, 0.80, 13), 2):
+            sm = audit.slice_metrics(ry_va, probs, sl_va, threshold=float(th))
+            dc_f1 = sm["per_slice"]["day_clear"]["f1"]
+            nr_f1 = sm["per_slice"]["night_rain"]["f1"]
+
+            w_t, b_t, th_t, ece_t = _best_temp_calibration(head.w, head.b, float(th))
+            nr_part = float(np.clip((nr_f1 - 0.55) / (0.93 - 0.55), 0.0, 1.0))
+            dc_pen = max(0.0, min_dc_f1 - dc_f1) * 12.0
+            ece_pen = max(0.0, ece_t - 0.055) * 5.0
+            obj = nr_part - dc_pen - ece_pen
+
+            cand_key = (obj, nr_f1, -abs(float(th) - 0.50))
+            if best_score is None or cand_key > best_score:
+                best_score = cand_key
+                best_out = {
+                    "w": np.asarray(w_t, dtype=float),
+                    "b": float(b_t),
+                    "threshold": float(th_t),
+                }
+
+    assert best_out is not None
+    return best_out
